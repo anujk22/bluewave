@@ -1,0 +1,532 @@
+import os
+import time
+import asyncio
+import logging
+import audioop  # keep imported/used so discord.py audio expectations are satisfied. [web:78]
+
+from datetime import datetime, timezone, timedelta
+from typing import List, Dict, Any, Tuple, Optional
+
+import pathlib
+import csv
+import re
+
+import requests
+from dotenv import load_dotenv
+
+import discord
+from discord.ext import commands
+
+from transformers import BertTokenizer, BertForSequenceClassification, pipeline  # [web:120][web:152][web:153][web:125]
+
+import config
+
+
+# --------------------------------------------------------
+# Logging
+# --------------------------------------------------------
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s"
+)
+logger = logging.getLogger("bluewave_news_bot")
+
+
+# --------------------------------------------------------
+# Ensure audioop is actually used
+# --------------------------------------------------------
+def _ensure_audioop_loaded(sample: bytes = b"\x00\x01\x02\x03"):
+    try:
+        audioop.bias(sample, 1, 0)
+    except Exception:
+        pass
+
+
+_ensure_audioop_loaded()
+
+
+# --------------------------------------------------------
+# Load environment (.env next to this file)
+# --------------------------------------------------------
+BASE_DIR = pathlib.Path(__file__).resolve().parent
+ENV_PATH = BASE_DIR / ".env"
+load_dotenv(dotenv_path=ENV_PATH)
+
+DISCORD_TOKEN = os.getenv("DISCORD_TOKEN")
+NEWS_CHANNEL_ID_STR = os.getenv("NEWS_CHANNEL_ID")
+FINNHUB_API_KEY = os.getenv("FINNHUB_API_KEY")
+
+try:
+    NEWS_CHANNEL_ID = int(NEWS_CHANNEL_ID_STR) if NEWS_CHANNEL_ID_STR else 0
+except ValueError:
+    NEWS_CHANNEL_ID = 0
+
+if not DISCORD_TOKEN or not NEWS_CHANNEL_ID or not FINNHUB_API_KEY:
+    raise RuntimeError(
+        "DISCORD_TOKEN, NEWS_CHANNEL_ID, and FINNHUB_API_KEY must be set in .env"
+    )
+
+FINNHUB_BASE_URL = "https://finnhub.io/api/v1"  # [web:3][web:4]
+
+MAX_POSTS_PER_SCAN = 15
+
+
+# --------------------------------------------------------
+# Ticker whitelist loading
+# --------------------------------------------------------
+WHITELIST_PATH = BASE_DIR / "tickers_whitelist.txt"
+
+TICKER_WHITELIST: set[str] = set()
+if WHITELIST_PATH.exists():
+    with WHITELIST_PATH.open("r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            TICKER_WHITELIST.add(line.upper())
+    logger.info("Loaded %d whitelisted tickers from %s", len(TICKER_WHITELIST), WHITELIST_PATH)
+else:
+    logger.warning("tickers_whitelist.txt not found; whitelist is empty. No items will match.")
+
+
+# --------------------------------------------------------
+# CSV logger for backtesting
+# --------------------------------------------------------
+SIGNALS_CSV_PATH = BASE_DIR / "news_signals.csv"
+
+def log_signal_to_csv(
+    ts_utc: datetime,
+    headline: str,
+    tickers: List[str],
+    fin_label: str,
+    fin_score: float,
+    impact_label: str,
+    source: str,
+    url: str,
+):
+    file_exists = SIGNALS_CSV_PATH.exists()
+    with SIGNALS_CSV_PATH.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        if not file_exists:
+            writer.writerow([
+                "timestamp_utc", "headline", "tickers",
+                "finbert_label", "finbert_score",
+                "finbert_impact", "source", "url"
+            ])
+        writer.writerow([
+            ts_utc.isoformat(),
+            headline,
+            ",".join(tickers),
+            fin_label,
+            f"{fin_score:.4f}",
+            impact_label,
+            source,
+            url
+        ])
+
+
+# --------------------------------------------------------
+# Discord bot setup
+# --------------------------------------------------------
+intents = discord.Intents.default()
+intents.message_content = True  # needed for commands. [web:78]
+bot = commands.Bot(command_prefix="!", intents=intents)
+
+
+# --------------------------------------------------------
+# Utility
+# --------------------------------------------------------
+def normalize_symbol(sym: str) -> str:
+    return sym.strip().upper()
+
+
+# --------------------------------------------------------
+# Ticker extraction – Finnhub 'related' + $TICKER/(TICKER) + company-news symbol + whitelist
+# --------------------------------------------------------
+
+DOLLAR_TICKER_PATTERN = re.compile(r"\$([A-Z0-9\.]{1,6})\b")
+PAREN_TICKER_PATTERN = re.compile(r"\(([A-Z0-9\.]{1,6})\)")
+
+
+def extract_tickers_from_related(item: Dict[str, Any]) -> List[str]:
+    related = item.get("related")
+    if not related:
+        return []
+    raw_tickers: List[str] = []
+    for raw in str(related).split(","):
+        t = normalize_symbol(raw)
+        if not t:
+            continue
+        if not re.fullmatch(r"[A-Z0-9\.]{1,6}", t):
+            continue
+        raw_tickers.append(t)
+
+    if not raw_tickers:
+        return []
+
+    if TICKER_WHITELIST:
+        filtered = [t for t in raw_tickers if t in TICKER_WHITELIST]
+    else:
+        filtered = raw_tickers
+
+    return sorted(set(filtered))
+
+
+def extract_tickers_from_text_strict(text: str) -> List[str]:
+    if not text:
+        return []
+
+    text_upper = text.upper()
+    tickers: set[str] = set()
+
+    for raw in DOLLAR_TICKER_PATTERN.findall(text_upper):
+        t = normalize_symbol(raw.strip(".,:;!?\"'"))
+        if not t:
+            continue
+        if TICKER_WHITELIST and t not in TICKER_WHITELIST:
+            continue
+        tickers.add(t)
+
+    for raw in PAREN_TICKER_PATTERN.findall(text_upper):
+        t = normalize_symbol(raw.strip(".,:;!?\"'"))
+        if not t:
+            continue
+        if TICKER_WHITELIST and t not in TICKER_WHITELIST:
+            continue
+        tickers.add(t)
+
+    return sorted(tickers)
+
+
+def extract_tickers_for_item(
+    item: Dict[str, Any],
+    text: str,
+    primary_symbol: Optional[str] = None,
+) -> List[str]:
+    tickers: set[str] = set()
+
+    rel = extract_tickers_from_related(item)
+    tickers.update(rel)
+
+    text_tickers = extract_tickers_from_text_strict(text)
+    tickers.update(text_tickers)
+
+    if primary_symbol:
+        sym = normalize_symbol(primary_symbol)
+        if not TICKER_WHITELIST or sym in TICKER_WHITELIST:
+            tickers.add(sym)
+
+    return sorted(tickers)
+
+
+# --------------------------------------------------------
+# Finnhub helpers – market news + company news
+# --------------------------------------------------------
+def fetch_general_news(category: str, max_items: int) -> List[Dict[str, Any]]:
+    params = {"category": category, "token": FINNHUB_API_KEY}
+    url = f"{FINNHUB_BASE_URL}/news"
+    resp = requests.get(url, params=params, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+    return data[:max_items]  # [web:1][web:3]
+
+
+def fetch_company_news(symbol: str, from_date: str, to_date: str, max_items: int) -> List[Dict[str, Any]]:
+    params = {
+        "symbol": symbol,
+        "from": from_date,
+        "to": to_date,
+        "token": FINNHUB_API_KEY,
+    }
+    url = f"{FINNHUB_BASE_URL}/company-news"  # [web:80]
+    resp = requests.get(url, params=params, timeout=10)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+    for item in data:
+        item["_primary_symbol"] = symbol
+    return data[:max_items]
+
+
+def filter_recent_news(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    now = datetime.now(timezone.utc)
+    max_age = timedelta(minutes=config.MAX_NEWS_AGE_MINUTES)
+
+    filtered: List[Dict[str, Any]] = []
+    for item in items:
+        ts = item.get("datetime")
+        if ts is None:
+            continue
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        if now - dt > max_age:
+            continue
+        if config.ONLY_ENGLISH:
+            lang = item.get("lang")
+            if lang and lang.lower() != "en":
+                continue
+        filtered.append(item)
+    return filtered
+
+
+# --------------------------------------------------------
+# FinBERT sentiment (local)
+# --------------------------------------------------------
+FINBERT_MODEL_NAME = "yiyanghkust/finbert-tone"  # [web:120][web:157][web:153][web:125]
+
+logger.info("Loading FinBERT model for financial sentiment: %s", FINBERT_MODEL_NAME)
+finbert_model = BertForSequenceClassification.from_pretrained(FINBERT_MODEL_NAME)
+finbert_tokenizer = BertTokenizer.from_pretrained(FINBERT_MODEL_NAME)
+finbert_pipe = pipeline(
+    "sentiment-analysis",
+    model=finbert_model,
+    tokenizer=finbert_tokenizer,
+)
+
+
+def analyze_sentiment_finbert(text: str) -> Tuple[str, float]:
+    if not text:
+        return "neutral", 0.0
+
+    truncated = text[:4000]  # safe length for BERT [web:169][web:177][web:179]
+
+    try:
+        result = finbert_pipe(truncated)[0]
+        label = result.get("label", "").lower()
+        score = float(result.get("score", 0.0))
+        return label, score
+    except Exception as e:
+        logger.exception("FinBERT sentiment failed: %s", e)
+        return "neutral", 0.0
+
+
+def finbert_impact(label: str, score: float) -> str:
+    label = label.lower()
+    if label in ("positive", "negative"):
+        if score >= 0.8:
+            return "high"
+        elif score >= 0.6:
+            return "medium"
+        else:
+            return "low"
+    return "low"
+
+
+def sentiment_to_range(label: str, score: float) -> str:
+    label = label.lower()
+    if label == "positive":
+        if score >= 0.8:
+            return "+2% to +5%"
+        elif score >= 0.6:
+            return "+1% to +3%"
+        else:
+            return "0% to +1%"
+    elif label == "negative":
+        if score >= 0.8:
+            return "-5% to -2%"
+        elif score >= 0.6:
+            return "-3% to -1%"
+        else:
+            return "-1% to 0%"
+    else:
+        return "-0.5% to +0.5%"
+
+
+# --------------------------------------------------------
+# Message formatting
+# --------------------------------------------------------
+def format_discord_message(
+    item: Dict[str, Any],
+    tickers: List[str],
+    fin_label: str,
+    fin_score: float,
+    fin_impact: str,
+    fin_range: str,
+) -> Tuple[str, datetime, str, str]:
+    headline = item.get("headline", "No headline")
+    url = item.get("url", "")
+    source = item.get("source", "Unknown")
+    dt_ts = item.get("datetime")
+
+    if dt_ts:
+        dt_dt = datetime.fromtimestamp(dt_ts, tz=timezone.utc)
+        dt_str = dt_dt.strftime("%Y-%m-%d %H:%M UTC")
+    else:
+        dt_dt = None
+        dt_str = "Unknown time"
+
+    ticker_str = ", ".join(tickers) if tickers else "None detected"
+
+    fin_label_clean = fin_label.capitalize()
+    fin_score_str = f"{fin_score:.2f}"
+    fin_impact_upper = fin_impact.upper()
+    tag_everyone = "@everyone " if fin_impact_upper == "HIGH" else ""
+
+    parts = [
+        f"{tag_everyone}**{headline}**",
+        f"Source: {source} | Time: {dt_str}",
+    ]
+    if url:
+        parts.append(f"Link: {url}")
+    parts.append(f"Tickers: `{ticker_str}`")
+    parts.append(
+        f"FinBERT sentiment: **{fin_label_clean}** (score {fin_score_str}, impact {fin_impact_upper})"
+    )
+    parts.append(
+        f"FinBERT rough range (NOT advice): **{fin_range}**"
+    )
+    parts.append("")
+    parts.append(
+        "These views are model-based heuristics only and are **not** financial advice."
+    )
+
+    return "\n".join(parts), dt_dt or datetime.now(timezone.utc), source, url
+
+
+async def send_startup_message():
+    channel = bot.get_channel(NEWS_CHANNEL_ID)
+    if channel is None:
+        logger.error("News channel ID %s not found; check NEWS_CHANNEL_ID.", NEWS_CHANNEL_ID)
+        return
+
+    msg = (
+        "✅ Bluewave news tracker is **online**.\n"
+        "Finnhub general + company news + FinBERT sentiment are enabled.\n"
+        "Tickers come from Finnhub `related`, strict $TICKER/(TICKER) matches, and company-news symbols, "
+        "filtered by your whitelist. Each scan posts up to "
+        f"{MAX_POSTS_PER_SCAN} FinBERT **MEDIUM/HIGH-impact** items and logs them to news_signals.csv."
+    )
+    await channel.send(msg)
+
+
+# --------------------------------------------------------
+# !scan_news command – general + company-news, FinBERT only
+# --------------------------------------------------------
+@bot.command(name="scan_news")
+async def scan_news(ctx: commands.Context):
+    await ctx.send(
+        "🔍 Scanning Finnhub general + company news with FinBERT sentiment. "
+        f"Will post up to {MAX_POSTS_PER_SCAN} MEDIUM/HIGH-impact items for your whitelisted tickers. Please wait..."
+    )
+
+    all_items: List[Dict[str, Any]] = []
+
+    # 1) General market news
+    for category in config.FINNHUB_NEWS_CATEGORIES:
+        try:
+            items = fetch_general_news(category, config.MAX_NEWS_PER_CATEGORY)
+            logger.info("Fetched %d general items for category %s", len(items), category)
+            all_items.extend(items)
+        except Exception as e:
+            logger.exception("Error fetching general news for category %s: %s", category, e)
+            await ctx.send(f"⚠️ Error fetching general news for `{category}`: {e}")
+            continue
+        time.sleep(0.3)
+
+    # 2) Company-specific news for selected tickers
+    today = datetime.now(timezone.utc).date()
+    from_date = (today - timedelta(days=3)).strftime("%Y-%m-%d")
+    to_date = today.strftime("%Y-%m-%d")
+
+    for sym in getattr(config, "COMPANY_NEWS_TICKERS", []):
+        try:
+            items = fetch_company_news(sym, from_date, to_date, max_items=5)
+            logger.info("Fetched %d company-news items for %s", len(items), sym)
+            all_items.extend(items)
+        except Exception as e:
+            logger.exception("Error fetching company news for %s: %s", sym, e)
+            continue
+        time.sleep(0.25)
+
+    if not all_items:
+        await ctx.send("No news items returned from Finnhub.")
+        return
+
+    recent_items = filter_recent_news(all_items)
+    if not recent_items:
+        await ctx.send(
+            f"No recent news within the last {config.MAX_NEWS_AGE_MINUTES} minutes "
+            "matched the current filters."
+        )
+        return
+
+    candidates: List[Tuple[Dict[str, Any], List[str], str, float, str, str]] = []
+
+    for item in recent_items:
+        headline = item.get("headline", "") or ""
+        summary = item.get("summary", "") or ""
+        text = " ".join(part for part in [headline, summary] if part)
+
+        primary_symbol = item.get("_primary_symbol")
+        tickers = extract_tickers_for_item(item, text, primary_symbol)
+        if not tickers:
+            continue
+
+        fin_label, fin_score = analyze_sentiment_finbert(text)
+        impact_label = finbert_impact(fin_label, fin_score)
+        if impact_label not in ("medium", "high"):
+            continue
+
+        fin_range = sentiment_to_range(fin_label, fin_score)
+        candidates.append((item, tickers, fin_label, fin_score, impact_label, fin_range))
+
+    if not candidates:
+        await ctx.send(
+            "✅ News scan complete. No FinBERT **MEDIUM/HIGH-impact** items for whitelisted tickers this run."
+        )
+        return
+
+    # Sort by impact (high > medium) then score
+    impact_priority = {"high": 1, "medium": 0}
+
+    def sort_key(c):
+        _item, _tickers, flabel, fscore, ilabel, _range = c
+        return (impact_priority.get(ilabel.lower(), 0), fscore)
+
+    candidates.sort(key=sort_key, reverse=True)
+
+    channel = bot.get_channel(NEWS_CHANNEL_ID) or ctx.channel
+
+    posted = 0
+    for item, tickers, fin_label, fin_score, impact_label, fin_range in candidates:
+        if posted >= MAX_POSTS_PER_SCAN:
+            break
+
+        message, ts_utc, source, url = format_discord_message(
+            item, tickers, fin_label, fin_score, impact_label, fin_range
+        )
+        await channel.send(message)
+        log_signal_to_csv(
+            ts_utc,
+            item.get("headline", "") or "",
+            tickers,
+            fin_label,
+            fin_score,
+            impact_label,
+            source,
+            url,
+        )
+        posted += 1
+        await asyncio.sleep(0.2)
+
+    await ctx.send(
+        f"✅ News scan complete. Posted {posted} FinBERT MEDIUM/HIGH-impact items."
+    )
+
+
+# --------------------------------------------------------
+# Events
+# --------------------------------------------------------
+@bot.event
+async def on_ready():
+    logger.info("Logged in as %s (ID: %s)", bot.user, bot.user.id)
+    await send_startup_message()
+
+
+# --------------------------------------------------------
+# Entry point
+# --------------------------------------------------------
+if __name__ == "__main__":
+    bot.run(DISCORD_TOKEN)
